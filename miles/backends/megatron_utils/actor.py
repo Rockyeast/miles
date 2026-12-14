@@ -1,4 +1,5 @@
 import atexit
+import gc
 import logging
 import os
 import shutil
@@ -32,7 +33,12 @@ from miles.backends.training_utils.loss.objective import (
     log_train_advantage_computation_event,
 )
 from miles.backends.training_utils.metrics import train_dump, train_token_reporter
-from miles.backends.training_utils.metrics.log_utils import log_cpu_memory, log_perf_data, log_rollout_data
+from miles.backends.training_utils.metrics.log_utils import (
+    log_cpu_memory,
+    log_perf_data,
+    log_rollout_data,
+    train_rollout_logprob_abs_diffs,
+)
 from miles.backends.training_utils.model_companion import (
     ModelCompanionInstallationUtils,
     ModelCompanionWeightVersionUtils,
@@ -41,6 +47,7 @@ from miles.backends.training_utils.replay.data import (
     attach_replay_data,
     register_replay_list_sequential,
     stream_blocks,
+    validate_zigzag_cp_replays,
 )
 from miles.backends.training_utils.types import TrainStepOutput
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
@@ -67,7 +74,7 @@ from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.misc import partition
 from miles.utils.object_store import StoreObjectRef, ValueSpec
 from miles.utils.reloadable_process_group import destroy_process_groups, monkey_patch_torch_dist, reload_process_groups
-from miles.utils.replay_base import all_replay_managers, routing_replay_manager
+from miles.utils.replay_base import all_replay_managers, indexer_replay_manager, routing_replay_manager
 from miles.utils.test_utils.fault_injector.actions.base import FaultHookContext, FaultHookResources
 from miles.utils.test_utils.fault_injector.controller import fault_hook_controller
 from miles.utils.test_utils.fault_injector.models import FaultHookOwner
@@ -239,6 +246,8 @@ class MegatronTrainRayActor(TrainRayActor):
         self._post_init_random_state = RandomState.capture()
 
         parallel_state = get_parallel_state()
+        if indexer_replay_manager.enabled and args.use_rollout_indexer_replay:
+            validate_zigzag_cp_replays(indexer_replay_manager)
         if parallel_state.cp.size > 1:
             from miles_plugins.models.hf_attention import detect_and_setup_hybrid_cp
 
@@ -260,6 +269,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     resume_from_ckpt=ckpt_load_config.resume_from_ckpt,
                     adapter_no_load_optim=ckpt_load_config.adapter_no_load_optim,
                 )
+            self._maybe_freeze_init_objects()
             if self.args.offload_train:
                 self.sleep()
             return load_output.start_rollout_id
@@ -305,12 +315,19 @@ class MegatronTrainRayActor(TrainRayActor):
 
             self.rollout_data_postprocess = load_function(x)
 
+        self._maybe_freeze_init_objects()
+
         if self.args.offload_train:
             self.sleep()
 
         self.prof.on_init_end()
 
         return load_output.start_rollout_id
+
+    def _maybe_freeze_init_objects(self) -> None:
+        if self.args.train_gc_freeze:
+            gc.collect()
+            gc.freeze()
 
     def _init_training_state(self) -> None:
         args = self.args
@@ -806,6 +823,10 @@ class MegatronTrainRayActor(TrainRayActor):
                     blocks=stream_blocks(m.replays),
                 )
 
+        # Rows the schedule left out of training are scored after the trained ones (--score-untrained-samples).
+        num_score_only_microbatches = rollout_data.get("num_score_only_microbatches", 0)
+        scored_microbatches = num_microbatches + ([num_score_only_microbatches] if num_score_only_microbatches else [])
+
         with inverse_timer("train_wait"), timer("train"):
             if self.args.compute_advantages_and_returns:
                 if "ref" in self.weights_backuper.backup_tags:
@@ -814,7 +835,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     rollout_data.update(
                         self._compute_log_prob(
                             data_iterator,
-                            num_microbatches,
+                            scored_microbatches,
                             rollout_id=rollout_id,
                             store_prefix="ref_",
                         )
@@ -826,7 +847,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     rollout_data.update(
                         self._compute_log_prob(
                             data_iterator,
-                            num_microbatches,
+                            scored_microbatches,
                             rollout_id=rollout_id,
                             store_prefix="teacher_",
                         )
@@ -844,7 +865,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     rollout_data.update(
                         self._compute_log_prob(
                             data_iterator,
-                            num_microbatches,
+                            scored_microbatches,
                             rollout_id=rollout_id,
                             store_prefix="",
                         )
@@ -852,6 +873,9 @@ class MegatronTrainRayActor(TrainRayActor):
                     for m in all_replay_managers:
                         if self._use_rollout_replay(m):
                             m.clear_all_forward()
+                    # rollout log-probs are optional (a custom generate may return none)
+                    if self.args.score_untrained_samples and "rollout_log_probs" in rollout_data:
+                        rollout_data["train_rollout_logprob_abs_diff"] = train_rollout_logprob_abs_diffs(rollout_data)
 
                 if self.args.use_critic:
                     if external_data is not None and get_parallel_state().is_pp_last_stage:
