@@ -196,6 +196,11 @@ def _hf_weights_on_device(
         yield from layout.stream(sd_adapter.to_hf({key: gather_full_param(state[key])}) if key in state else {})
 
 
+def _adapter_uses_fused_experts(sd_adapter) -> bool:
+    """True when the engine loads this adapter's grouped experts under their fused HF names (e.g. GPT-OSS)."""
+    return any(key.endswith(".experts.gate_up_proj_bias") for key in sd_adapter.from_hf_map)
+
+
 def _local_experts(sd_adapter, state, keys: list[str], *, engine_size: int) -> Iterator[tuple[str, torch.Tensor]]:
     """This rank's experts as whole HF tensors on its device, named by their global expert ids.
 
@@ -205,9 +210,13 @@ def _local_experts(sd_adapter, state, keys: list[str], *, engine_size: int) -> I
     engine (experts Shard(0) along dp_shard = k, replicated along dp_replicate). Any other split is refused below."""
     rank, world = dist.get_rank() % engine_size, engine_size
     device = current_platform.current_device()
+    fused_experts = _adapter_uses_fused_experts(sd_adapter)
     for key in keys:
         # under FSDP CPU offload the shards live on the host; the bucket goes out from the device
         converted = sd_adapter.to_hf({key: _on_device(state[key], device)})
+        if fused_experts and any(_GROUPED_EXPERT_OR_BIAS_NAME.search(name) for name in converted):
+            yield from _grouped_experts_fused(converted, rank=rank, world=world)
+            continue
         if any(_GROUPED_EXPERT_NAME.search(name) for name in converted):
             yield from _grouped_experts_by_id(converted, titan_shape=state[key].shape, rank=rank, world=world)
             continue
@@ -234,7 +243,36 @@ _GROUPED_LAYOUT = {
     projection: layout for layout, projections in _PER_EXPERT_PROJECTIONS.items() for projection in projections
 }
 _GROUPED_EXPERT_NAME = re.compile(rf"\.experts\.({'|'.join(_PER_EXPERT_PROJECTIONS)})$")
+_GROUPED_EXPERT_OR_BIAS_NAME = re.compile(r"\.experts\.(gate_up_proj|down_proj)(_bias)?$")
 _PER_EXPERT_NAME = re.compile(rf"\.experts\.\d+\.({'|'.join(_GROUPED_LAYOUT)})\.weight$")
+
+
+def _assert_even_ep_shard(name: str, grouped: DTensor, *, rank: int, world: int) -> int:
+    assert isinstance(grouped, DTensor), f"{name} is not a DTensor sharded over the {world} ranks"
+    num_experts = grouped.shape[0]
+    local_shape, global_offset = compute_local_shape_and_global_offset(
+        grouped.shape, grouped.device_mesh, grouped.placements
+    )
+    # the engine skips experts it does not own, so any other split would leave some stale silently
+    assert (
+        local_shape == (num_experts // world, *grouped.shape[1:])
+        and global_offset[0] == rank * num_experts // world
+        and num_experts % world == 0
+    ), (
+        f"this rank feeds engine EP rank {rank} of {world} but holds rows {global_offset[0]}+{local_shape} of "
+        f"{name} ({grouped.placements} over mesh {tuple(grouped.device_mesh.shape)}), not whole experts of an "
+        "even split"
+    )
+    return num_experts
+
+
+def _grouped_experts_fused(
+    converted: dict[str, DTensor], *, rank: int, world: int
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield this EP rank's local Shard(0) slice under the fused HF name (GPT-OSS weights and biases)."""
+    for name, grouped in converted.items():
+        _assert_even_ep_shard(name, grouped, rank=rank, world=world)
+        yield name, grouped.to_local()
 
 
 def _grouped_experts_by_id(
@@ -248,21 +286,7 @@ def _grouped_experts_by_id(
     its experts, whole: FSDP alone (trainer EP = 1), trainer EP over every rank, or HSDP whose shard group is one
     engine all put them there."""
     for name, grouped in converted.items():
-        assert isinstance(grouped, DTensor), f"{name} is not a DTensor sharded over the {world} ranks"
-        num_experts = grouped.shape[0]
-        local_shape, global_offset = compute_local_shape_and_global_offset(
-            grouped.shape, grouped.device_mesh, grouped.placements
-        )
-        # the engine skips experts it does not own, so any other split would leave some stale silently
-        assert (
-            local_shape == (num_experts // world, *grouped.shape[1:])
-            and global_offset[0] == rank * num_experts // world
-            and num_experts % world == 0
-        ), (
-            f"this rank feeds engine EP rank {rank} of {world} but holds rows {global_offset[0]}+{local_shape} of "
-            f"{name} ({grouped.placements} over mesh {tuple(grouped.device_mesh.shape)}), not whole experts of an "
-            "even split"
-        )
+        num_experts = _assert_even_ep_shard(name, grouped, rank=rank, world=world)
         # the per-expert split takes rows of torchtitan's [E, out, in] layout (w13 [E, 2, F, D] -> [E, 2F, D]);
         # an adapter that transposes them (gpt-oss: [E, D, 2F]) would send wrong per-expert tensors
         rows_by_columns = (titan_shape[1:-1].numel(), titan_shape[-1])
