@@ -198,7 +198,7 @@ def _hf_weights_on_device(
 
 def _adapter_uses_fused_experts(sd_adapter) -> bool:
     """True when the engine loads this adapter's grouped experts under their fused HF names (e.g. GPT-OSS)."""
-    return any(key.endswith(".experts.gate_up_proj_bias") for key in sd_adapter.from_hf_map)
+    return type(sd_adapter).__name__ == "GptOssStateDictAdapter"
 
 
 def _local_experts(sd_adapter, state, keys: list[str], *, engine_size: int) -> Iterator[tuple[str, torch.Tensor]]:
