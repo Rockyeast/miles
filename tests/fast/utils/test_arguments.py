@@ -5119,3 +5119,97 @@ class TestMultimodalTokenSpaceProcessingArgs:
             _check_multimodal_token_space_processing_args(
                 args, sglang=SglangConfig(models=[actor], base_args=self._SUPPORTED)
             )
+
+
+class TestSglangAbortAuthValidation:
+    def test_parse_args_rejects_conflicting_rollout_group_tokens_and_allows_frozen_models(self, tmp_path):
+        """Startup validation guards rollout (`update_weights`) models without rejecting independent frozen models."""
+        conflicting_actor_yaml = tmp_path / "conflicting_actor.yaml"
+        conflicting_actor_yaml.write_text(
+            "sglang:\n"
+            "  - name: actor\n"
+            "    update_weights: true\n"
+            "    server_groups:\n"
+            "      - worker_type: regular\n"
+            "        num_gpus: 1\n"
+            "        overrides:\n"
+            "          admin_api_key: secret-a\n"
+            "      - worker_type: regular\n"
+            "        num_gpus: 1\n"
+            "        overrides:\n"
+            "          admin_api_key: secret-b\n"
+        )
+        with pytest.raises(AssertionError, match="one effective SGLang auth token") as exc_info:
+            parse_megatron_test_config("--sglang-config", str(conflicting_actor_yaml), "--rollout-num-gpus", "2")
+        assert "secret-a" not in str(exc_info.value) and "secret-b" not in str(exc_info.value)
+
+        frozen_eval_yaml = tmp_path / "frozen_eval.yaml"
+        frozen_eval_yaml.write_text(
+            "sglang:\n"
+            "  - name: actor\n"
+            "    update_weights: true\n"
+            "    server_groups:\n"
+            "      - worker_type: regular\n"
+            "        num_gpus: 1\n"
+            "        overrides:\n"
+            "          admin_api_key: actor-secret\n"
+            "  - name: eval\n"
+            "    model_path: /eval-model\n"
+            "    update_weights: false\n"
+            "    server_groups:\n"
+            "      - worker_type: regular\n"
+            "        num_gpus: 1\n"
+            "        overrides:\n"
+            "          admin_api_key: eval-secret-a\n"
+            "      - worker_type: regular\n"
+            "        num_gpus: 1\n"
+            "        overrides:\n"
+            "          admin_api_key: eval-secret-b\n"
+        )
+        parsed = parse_megatron_test_config("--sglang-config", str(frozen_eval_yaml), "--rollout-num-gpus", "3")
+        assert [m.name for m in parsed.sglang.models] == ["actor", "eval"]
+
+        frozen_primary_yaml = tmp_path / "frozen_primary.yaml"
+        frozen_primary_yaml.write_text(
+            "sglang:\n"
+            "  - name: eval\n"
+            "    model_path: /eval-model\n"
+            "    update_weights: false\n"
+            "    server_groups:\n"
+            "      - worker_type: regular\n"
+            "        num_gpus: 1\n"
+            "        overrides:\n"
+            "          admin_api_key: eval-secret-a\n"
+            "      - worker_type: regular\n"
+            "        num_gpus: 1\n"
+            "        overrides:\n"
+            "          admin_api_key: eval-secret-b\n"
+        )
+        with pytest.raises(AssertionError, match="one effective SGLang auth token"):
+            parse_megatron_test_config(
+                "--debug-rollout-only",
+                "--sglang-config",
+                str(frozen_primary_yaml),
+                "--rollout-num-gpus",
+                "2",
+            )
+
+        parsed_train_only = parse_megatron_test_config(
+            "--debug-train-only",
+            "--eval-num-gpus",
+            "2",
+            "--eval-interval",
+            "1",
+            "--eval-prompt-data",
+            "gsm8k",
+            str(tmp_path / "eval.jsonl"),
+            "--eval-hf-dir",
+            str(tmp_path / "eval-hf"),
+            "--rollout-function-path",
+            "miles.rollout.sft_rollout.generate_rollout",
+            "--eval-function-path",
+            "miles.rollout.inference_rollout.inference_rollout_common.InferenceRolloutFn",
+            "--sglang-config",
+            str(frozen_primary_yaml),
+        )
+        assert [m.name for m in parsed_train_only.sglang.models] == ["eval"]

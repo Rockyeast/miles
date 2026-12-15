@@ -43,6 +43,53 @@ def _compute_headers(api_key: str | None) -> dict[str, str]:
     }
 
 
+def _effective_abort_token(sglang: Any, groups: list[Any], *, rollout_external: bool) -> str | None:
+    if groups:
+        pairs = [(sglang.get_value("api_key", group=g), sglang.get_value("admin_api_key", group=g)) for g in groups]
+    else:
+        pairs = [(sglang.base_args["api_key"], sglang.base_args["admin_api_key"])]
+
+    tokens = {
+        (resolve_admin_api_key(admin_key) if rollout_external else admin_key) or api_key
+        for api_key, admin_key in pairs
+    }
+    assert (
+        len(tokens) == 1
+    ), "Rollout abort requires one effective SGLang auth token across server groups behind the rollout router"
+    (token,) = tokens
+    return token
+
+
+def validate_sglang_abort_auth(sglang: Any, *, validate_primary: bool = True) -> None:
+    """Fail at argument validation if a rollout-targeted model mixes distinct SGLang abort tokens across server groups."""
+    for idx, model in enumerate(sglang.models):
+        if not model.update_weights and not (validate_primary and idx == 0):
+            continue
+        groups = [group for group in model.server_groups if group.worker_type != WorkerType.PLACEHOLDER]
+        _effective_abort_token(sglang, groups, rollout_external=False)
+
+
+def resolve_rollout_abort_headers(args: Any) -> dict[str, str] | None:
+    """Bearer headers for `/abort_request` on the rollout router's SGLang workers, or `None` when unauthenticated."""
+    sglang = args.sglang
+    routers = args.sglang_model_routers
+    if routers is not None:
+        router = (args.sglang_router_ip, args.sglang_router_port)
+        model_ids = [name for name, address in routers.items() if address == router]
+        assert len(model_ids) == 1, f"Rollout abort requires one model for router {router!r}; got {model_ids}"
+        target_models = [model for model in sglang.models if model.name == model_ids[0]]
+    else:
+        target_models = sglang.models[:1]
+    groups = [
+        group
+        for model in target_models
+        for group in model.server_groups
+        if group.worker_type != WorkerType.PLACEHOLDER
+    ]
+    token = _effective_abort_token(sglang, groups, rollout_external=args.rollout_external)
+    return _compute_headers(token) if token else None
+
+
 async def probe_server_healthy(server_url: str, api_key: str | None, timeout: float | httpx.Timeout = 5.0) -> bool:
     try:
         response = await GeneralHttpClientProvider.client().get(
